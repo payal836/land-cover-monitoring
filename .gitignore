@@ -1,0 +1,39 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Virtual env
+.venv/
+env/
+venv/
+
+# Mac
+.DS_Store
+
+# Model weights (ignore only weights)
+models/*.pth
+
+# Keep code inside models/
+!models/*.py
+
+# Cache
+*.pkl
+*.cache
+
+# # Streamlit
+# .streamlit/
+
+# Logs
+*.log
+
+# Dataset
+data/
+datasets/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# # GEE / secrets
+# .env
