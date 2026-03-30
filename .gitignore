@@ -31,6 +31,7 @@ models/*.pth
 # Dataset
 data/
 datasets/
+gee_dataset/
 
 # Jupyter
 .ipynb_checkpoints/

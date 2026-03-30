@@ -11,8 +11,8 @@ from dataclasses import dataclass
 
 
 # Defaults: overlapping tiles (smaller context per patch + overlap → smoother maps)
-DEFAULT_PATCH_SIZE = 128
-DEFAULT_STRIDE = 64
+DEFAULT_PATCH_SIZE = 64
+DEFAULT_STRIDE = 224
 # Training / classifier spatial size (train_model.py uses 224×224)
 MODEL_INPUT_SIZE = 224
 

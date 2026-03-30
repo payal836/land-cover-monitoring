@@ -47,9 +47,17 @@ CLASS_GROUPS = {
 }
 
 MODEL_DIR = Path("models")
-DEFAULT_MODEL_PATH = MODEL_DIR / "efficientnet_model.pth"
 
+FINETUNED_MODEL_PATH = MODEL_DIR / "finetuned_model.pth"
+BASE_MODEL_PATH = MODEL_DIR / "efficientnet_model.pth"
 
+# Choose model safely
+if FINETUNED_MODEL_PATH.exists():
+    DEFAULT_MODEL_PATH = FINETUNED_MODEL_PATH
+    print("[MODEL] Using fine-tuned model")
+else:
+    DEFAULT_MODEL_PATH = BASE_MODEL_PATH
+    print("[MODEL] Using base model")
 # ─────────────────────────── Model Loading ───────────────────────────
 
 def load_model(model_path: str = None,
@@ -356,6 +364,27 @@ def class_map_to_rgb(class_map: np.ndarray,
     return rgb
 
 
+def classify_with_indices(image):
+    ndvi = image[:, :, 3]
+    ndwi = image[:, :, 4]
+
+    h, w = ndvi.shape
+    class_map = np.zeros((h, w), dtype=np.int32)
+
+    for i in range(h):
+        for j in range(w):
+            if ndwi[i, j] > 0.1:
+                class_map[i, j] = 3  # Water
+            elif ndvi[i, j] > 0.5:
+                class_map[i, j] = 1  # Forest
+            elif ndvi[i, j] > 0.3:
+                class_map[i, j] = 2  # Vegetation
+            else:
+                class_map[i, j] = 0  # Urban
+
+    return class_map
+
+
 # ─────────────────────────── Full Classification Pipeline ────────────
 
 def classify_image(image: np.ndarray,
@@ -367,6 +396,32 @@ def classify_image(image: np.ndarray,
     Complete classification pipeline: preprocess → classify → reconstruct soft map.
     """
     from pipeline.preprocessing import preprocess_image
+
+    print("[INFO] Using NDVI-based classification (Demo Mode)")
+
+    if image.ndim == 3 and image.shape[2] >= 5:
+        grouped_class_names = ["Urban", "Forest", "Vegetation", "Water"]
+        class_map = classify_with_indices(image)
+        confidence_map = np.ones_like(class_map, dtype=float)
+
+        distribution = compute_distribution(class_map, grouped_class_names)
+        grouped = compute_grouped_distribution(distribution)
+        rgb_map = class_map_to_rgb(class_map, grouped_class_names)
+
+        return {
+            "class_map": class_map,
+            "confidence_map": confidence_map,
+            "rgb_map": rgb_map,
+            "distribution": distribution,
+            "grouped_distribution": grouped,
+            "class_names": grouped_class_names, # Re-mapped to strictly len()==4 (Urban, Forest, Vegetation, Water)
+            "confidence_mean": 1.0,
+            "confidence_min": 1.0,
+            "predictions": np.array([], dtype=np.int64),
+            "confidences": np.array([], dtype=np.float32),
+            "probabilities": np.array([], dtype=np.float32),
+            "method": "ndvi_demo_mode",
+        }
 
     # Load model
     model, class_names, device = load_model(model_path)
