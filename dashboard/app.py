@@ -9,6 +9,7 @@ Run with: streamlit run dashboard/app.py
 
 import os
 import sys
+import hashlib
 import numpy as np
 import streamlit as st
 from pathlib import Path
@@ -25,8 +26,7 @@ from utils.geolocation import get_location_info, get_bounding_box
 from utils.visualization import (
     plot_land_cover_map, plot_transition_heatmap, plot_pie_chart,
     plot_urban_growth, plot_gauge, plot_green_cover_loss,
-    plot_satellite_image, plot_metrics_summary, CLASS_COLORS, DISPLAY_NAMES,
-    plot_confidence_map
+    plot_satellite_image, plot_metrics_summary, CLASS_COLORS, DISPLAY_NAMES
 )
 from pipeline.preprocessing import preprocess_image
 from pipeline.classification import (
@@ -189,16 +189,16 @@ with st.sidebar:
 
     patch_size = st.selectbox(
         "Patch Size",
-        [128, 224, 64],
+        [64, 128, 224],
         index=0,
-        help="Crop size before resizing to 224×224 for the model. Smaller = more localized labels."
+        help="Crop size before resizing to 64×64 for the model. Smaller (64) = research standard."
     )
 
     stride = st.selectbox(
         "Stride (overlap)",
-        [64, 32, 96, 112, 128, 224],
+        [16, 32, 64, 96, 112, 128, 224],
         index=0,
-        help="Lower stride = more overlap = slower but more accurate"
+        help="Lower stride (16) = more overlap = research-grade dense mapping"
     )
 
     st.caption(
@@ -274,7 +274,8 @@ def fetch_data(bbox, year, use_demo=False, project_id=None, _location_key=None):
 
     if use_demo:
         from pipeline.data_fetch import generate_demo_data
-        seed = hash(f"{bbox['min_lat']}_{bbox['min_lon']}_{year}") % (2**31)
+        seed_str = f"{bbox['min_lat']}_{bbox['min_lon']}_{year}"
+        seed = int(hashlib.md5(seed_str.encode()).hexdigest(), 16) % (2**31)
         return generate_demo_data(bbox, image_size=512, seed=seed)
     else:
         from pipeline.data_fetch import fetch_satellite_image
@@ -288,6 +289,12 @@ def fetch_data(bbox, year, use_demo=False, project_id=None, _location_key=None):
 
 def run_classification(image, patch_size=128, stride=64):
     """Run classification on an image (no caching — must re-run per location)."""
+    # FORCE HD Mode for Multispectral Model (13 bands)
+    if image.ndim == 3 and image.shape[2] == 13:
+        patch_size = 64
+        stride = 16
+        print(f"[APP] Forcing HD Mode for 13-band MS model (64px patches, 16px stride)")
+        
     return classify_image(image, patch_size=patch_size, stride=stride)
 
 
@@ -340,7 +347,8 @@ if run_pipeline:
             with st.status("🧠 Generating classification...", expanded=True) as status:
                 from pipeline.data_fetch import generate_demo_classification
 
-                seed_t1 = hash(f"{bbox['min_lat']}_{bbox['min_lon']}_{year_t1}_cls") % (2**31)
+                seed_str1 = f"{bbox['min_lat']}_{bbox['min_lon']}_{year_t1}_cls"
+                seed_t1 = int(hashlib.md5(seed_str1.encode()).hexdigest(), 16) % (2**31)
                 st.write(f"Classifying T1 ({year_t1})...")
                 result_t1 = generate_demo_classification(bbox, year_t1,
                                                           image_size=image_t1.shape[0],
@@ -348,7 +356,8 @@ if run_pipeline:
                 st.write(f"  Classes found: {len(result_t1['distribution'])} | "
                          f"Avg confidence: {result_t1['confidence_mean']:.3f}")
 
-                seed_t2 = hash(f"{bbox['min_lat']}_{bbox['min_lon']}_{year_t2}_cls") % (2**31)
+                seed_str2 = f"{bbox['min_lat']}_{bbox['min_lon']}_{year_t2}_cls"
+                seed_t2 = int(hashlib.md5(seed_str2.encode()).hexdigest(), 16) % (2**31)
                 st.write(f"Classifying T2 ({year_t2})...")
                 result_t2 = generate_demo_classification(bbox, year_t2,
                                                           image_size=image_t2.shape[0],
@@ -437,6 +446,16 @@ if run_pipeline:
                     if pct > 70.0:
                         st.warning(f"⚠️ **Warning**: Model is overgeneralizing. >70% pixels classified as **{name}** in T2.")
                 
+                # 🚀 ELITE RESEARCH UPGRADE: Temporal Consistency Enforcement
+                # Ensures Urban areas are permanent and filters out classification noise
+                from pipeline.classification import enforce_temporal_consistency
+                result_t2["class_map"] = enforce_temporal_consistency(
+                    result_t1["class_map"], 
+                    result_t2["class_map"], 
+                    result_t2["class_names"],
+                    result_t2["confidence_map"]
+                )
+                
                 status.update(label="✅ Classification complete!", state="complete")
 
         # ── Step 5: Transition Analysis ──
@@ -513,20 +532,17 @@ if run_pipeline:
             )
             st.pyplot(fig)
 
-        # ── Section 3: Confidence Maps ──
-        st.markdown("### 🔍 Model Confidence Maps")
+        # ── Section 3: Uncertainty Heatmaps (Elite Research Mode) ──
+        # This highlights exactly where the model is confident vs. confused (Heatmap of Confusion)
+        st.markdown("### 🧠 Uncertainty Heatmaps (Model Confidence)")
+        st.caption("Dark/Purple = Model is Confused | Bright Yellow = Model is Certain")
         col1, col2 = st.columns(2)
         with col1:
-            fig = plot_confidence_map(
-                result_t1["confidence_map"],
-                f"Confidence Score — {year_t1}"
-            )
+            from utils.visualization import plot_confidence_map
+            fig = plot_confidence_map(result_t1["confidence_map"], f"Uncertainty — {year_t1}")
             st.pyplot(fig)
         with col2:
-            fig = plot_confidence_map(
-                result_t2["confidence_map"],
-                f"Confidence Score — {year_t2}"
-            )
+            fig = plot_confidence_map(result_t2["confidence_map"], f"Uncertainty — {year_t2}")
             st.pyplot(fig)
 
         # ── Section 4: Distribution Pie Charts ──

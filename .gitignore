@@ -38,3 +38,7 @@ gee_dataset/
 
 # # GEE / secrets
 # .env
+
+Archive.zip
+*.zip
+

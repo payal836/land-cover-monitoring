@@ -166,13 +166,19 @@ def _save_to_cache(cache_key: str, image: np.ndarray, meta: Dict):
 # ─────────────────────────── Sentinel-2 Fetch ────────────────────────
 
 def mask_s2_clouds(image):
-    scl = image.select("SCL")
+    """
+    Mask clouds in Sentinel-2 Level-1C imagery using the QA60 band.
+    QA60 bit 10 is opaque clouds, bit 11 is cirrus clouds.
+    """
+    qa = image.select('QA60')
+
+    # Bits 10 and 11 should be zero for clear conditions
+    cloud_bit_mask = 1 << 10
+    cirrus_bit_mask = 1 << 11
 
     mask = (
-        scl.eq(4)  # vegetation
-        .Or(scl.eq(5))  # bare soil
-        .Or(scl.eq(6))  # water
-        .Or(scl.eq(7))  # unclassified
+        qa.bitwiseAnd(cloud_bit_mask).eq(0)
+        .And(qa.bitwiseAnd(cirrus_bit_mask).eq(0))
     )
 
     return image.updateMask(mask)
@@ -196,12 +202,12 @@ def fetch_sentinel2(bbox: Dict, start_date: str, end_date: str,
         bbox["max_lon"], bbox["max_lat"]
     ])
 
-    # Fetch Sentinel-2 Surface Reflectance (harmonized collection)
+    # Fetch Sentinel-2 Level-1C (harmonized collection includes B10)
     collection = (
-        ee.ImageCollection("COPERNICUS/S2_SR_HARMONIZED")
+        ee.ImageCollection("COPERNICUS/S2_HARMONIZED")
         .filterBounds(region)
         .filterDate(start_date, end_date)
-        .filter(ee.Filter.lt("CLOUDY_PIXEL_PERCENTAGE", 10))
+        .filter(ee.Filter.lt("CLOUDY_PIXEL_PERCENTAGE", 20)) # Relaxed from 10%
     )
     collection = collection.map(mask_s2_clouds)
 
@@ -214,26 +220,17 @@ def fetch_sentinel2(bbox: Dict, start_date: str, end_date: str,
             f"Try expanding the date range or increasing cloud cover tolerance."
         )
 
-    if use_indices:
+    MS_BANDS = ['B1', 'B2', 'B3', 'B4', 'B5', 'B6', 'B7', 'B8', 'B8A', 'B9', 'B10', 'B11', 'B12']
 
-        def _process(img):
-            rgb = img.select(["B4", "B3", "B2"]).divide(10000)
-            ndvi = img.normalizedDifference(["B8", "B4"]).rename("NDVI")
-            ndwi = img.normalizedDifference(["B3", "B8"]).rename("NDWI")
-            return rgb.addBands(ndvi).addBands(ndwi)
-    else:
+    def _process(img):
+        return img.select(MS_BANDS)
 
-        def _process(img):
-            return img.select(["B4", "B3", "B2"]).divide(10000)
-
-    composite = collection.map(_process).median()
+    composite = collection.map(_process).median().unmask(0)
     image_array = _ee_image_to_numpy(
         composite, region, use_indices=use_indices, source="sentinel2"
     )
 
-    band_names = (
-        ['B4', 'B3', 'B2', 'NDVI', 'NDWI'] if use_indices else ['B4', 'B3', 'B2']
-    )
+    band_names = MS_BANDS
     metadata = {
         "source": "Sentinel-2",
         "start_date": start_date,
@@ -346,133 +343,85 @@ def fetch_landsat8(bbox: Dict, start_date: str, end_date: str,
 
 # ─────────────────────────── EE to NumPy ─────────────────────────────
 
-def _download_thumb_png(url: str):
-    """Download a getThumbURL PNG and return a PIL Image."""
-    import urllib.request
-    from PIL import Image
-    import io
-
-    req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
-    with urllib.request.urlopen(req) as response:
-        img_data = response.read()
-    return Image.open(io.BytesIO(img_data))
-
-
-def _resize_to_match(arr: np.ndarray, target_h: int, target_w: int) -> np.ndarray:
-    """Resize a 2D or HxWx1 array to (target_h, target_w) using bilinear."""
-    from PIL import Image
-
-    if arr.ndim == 2:
-        pil_img = Image.fromarray(arr.astype(np.float32), mode='F')
-    else:
-        pil_img = Image.fromarray(arr[:, :, 0].astype(np.float32), mode='F')
-    resized = pil_img.resize((target_w, target_h), Image.BILINEAR)
-    out = np.array(resized, dtype=np.float32)
-    if arr.ndim == 3:
-        return out[:, :, np.newaxis]
-    return out
-
-
-def _ee_rgb_thumb_to_numpy(image, region, dimensions: int,
-                           rgb_min: float, rgb_max: float) -> np.ndarray:
-    """Single RGB thumbnail → (H, W, 3) float32 in [0, 1]."""
-    url = image.getThumbURL({
-        'region': region,
-        'dimensions': dimensions,
-        'min': rgb_min,
-        'max': rgb_max,
-        'format': 'png',
-    })
-    pil_img = _download_thumb_png(url).convert('RGB')
-    rgb = np.array(pil_img).astype(np.float32) / 255.0
-    return rgb
-
-
-def _ee_index_thumb_to_numpy(image, region, dimensions: int,
-                             band_name: str) -> np.ndarray:
-    """
-    Single-band index thumbnail (NDVI or NDWI) → (H, W) float32 in [-1, 1].
-    Earth Engine maps [min, max] linearly to the PNG grayscale.
-    """
-    url = image.select(band_name).getThumbURL({
-        'region': region,
-        'dimensions': dimensions,
-        'min': -1.0,
-        'max': 1.0,
-        'format': 'png',
-    })
-    pil_img = _download_thumb_png(url)
-    if pil_img.mode != 'L':
-        pil_img = pil_img.convert('L')
-    gray = np.array(pil_img).astype(np.float32) / 255.0
-    return gray * 2.0 - 1.0
-
-
-def _ee_image_to_numpy(image, region, dimensions: int = 512,
-                       use_indices: bool = False,
+def _ee_image_to_numpy(image, region, use_indices: bool = False,
                        source: str = "sentinel2") -> np.ndarray:
     """
-    Convert an Earth Engine image to a NumPy array via getThumbURL PNG downloads.
-
-    Legacy path (use_indices=False): one RGB thumbnail, shape (H, W, 3).
-
-    Extended path (use_indices=True): RGB + NDVI + NDWI thumbnails stacked to
-    shape (H, W, 5) in order [R, G, B, NDVI, NDWI] (band names depend on source).
+    Convert an Earth Engine image to a NumPy array via sampleRectangle.
     """
-    rgb_min = 0.0
-    rgb_max = 0.3
-
-    if not use_indices:
-        try:
-            rgb = _ee_rgb_thumb_to_numpy(image, region, dimensions, rgb_min, rgb_max)
-            print(
-                f"[GEE] output shape: {rgb.shape} | bands: [B4, B3, B2] (RGB) | "
-                f"source={source}"
-            )
-            print(
-                f"[GEE] Extracted Image via getThumbURL | shape: {rgb.shape} | "
-                f"min: {rgb.min():.4f} | max: {rgb.max():.4f}"
-            )
-            return rgb
-        except Exception as e:
-            raise RuntimeError(f"Failed to download image via getThumbURL: {e}")
-
-    # Five-channel: separate thumbs for RGB + NDVI + NDWI (PNG cannot encode 5 bands).
     try:
-        if source == "sentinel2":
-            rgb_img = image.select(['B4', 'B3', 'B2'])
-        else:
-            rgb_img = image.select(['SR_B4', 'SR_B3', 'SR_B2'])
+        # Step 1: Detect if the request is too large for a single sampleRectangle
+        # Earth Engine limit is ~262,144 pixels.
+        coords = region.coordinates().get(0).getInfo()
+        lons = [c[0] for c in coords]
+        lats = [c[1] for c in coords]
+        min_lon, max_lon = min(lons), max(lons)
+        min_lat, max_lat = min(lats), max(lats)
+        
+        # Estimate pixel dimensions at 'scale' (approximate)
+        approx_w = int(abs(max_lon - min_lon) * 111000 * np.cos(np.radians(min_lat)) / 10) # Using scale=10
+        approx_h = int(abs(max_lat - min_lat) * 111000 / 10)
+        
+        # If total pixels > 250,000, we use a 3x3 tiling strategy to be safely within the 262,144 limit
+        if approx_w * approx_h > 250000:
+            print(f"[GEE] Request is large ({approx_w}x{approx_h} px). Using 3x3 tiling for safety...")
+            
+            # Divide into 3 segments for both lon and lat
+            lon_steps = np.linspace(min_lon, max_lon, 4)
+            lat_steps = np.linspace(min_lat, max_lat, 4)
+            
+            # We'll build the grid row by row (Top to Bottom, West to East)
+            # lat_steps are [min, ..., max], so we reverse for Top-to-Bottom order
+            all_rows = []
+            for i in reversed(range(3)): # Latitude (Rows)
+                row_tiles = []
+                for j in range(3): # Longitude (Cols)
+                    q_coords = [lon_steps[j], lat_steps[i], lon_steps[j+1], lat_steps[i+1]]
+                    q_rect = ee.Geometry.Rectangle(q_coords)
+                    # Recursive call
+                    q_array = _ee_image_to_numpy(image, q_rect, use_indices, source)
+                    row_tiles.append(q_array)
+                
+                # Concatenate row horizontally
+                all_rows.append(np.concatenate(row_tiles, axis=1))
+            
+            # Concatenate all rows vertically
+            stacked = np.concatenate(all_rows, axis=0)
+            
+            print(f"[GEE] 3x3 Tiled reconstruction complete | Final shape: {stacked.shape}")
+            return stacked
 
-        rgb = _ee_rgb_thumb_to_numpy(rgb_img, region, dimensions, rgb_min, rgb_max)
-        h, w = rgb.shape[:2]
+        # --- Standard Single Fetch (Small Area) ---
+        # Resolution alignment and unmasking are critical for sampleRectangle
+        # Using 10m scale to match original EuroSAT-MS training resolution
+        reprojected = image.reproject(crs='EPSG:3857', scale=10).unmask(0)
+        
+        feature = reprojected.sampleRectangle(region=region)
+        properties = feature.getInfo().get('properties', {})
+        
+        MS_BANDS = ['B1', 'B2', 'B3', 'B4', 'B5', 'B6', 'B7', 'B8', 'B8A', 'B9', 'B10', 'B11', 'B12']
+        if source != "sentinel2":
+            raise NotImplementedError("Only Sentinel-2 is supported for multispectral extraction")
 
-        ndvi = _ee_index_thumb_to_numpy(image, region, dimensions, 'NDVI')
-        ndwi = _ee_index_thumb_to_numpy(image, region, dimensions, 'NDWI')
-
-        if ndvi.shape != (h, w):
-            ndvi = _resize_to_match(ndvi, h, w)
-        if ndwi.shape != (h, w):
-            ndwi = _resize_to_match(ndwi, h, w)
-
-        stacked = np.stack([rgb[:, :, 0], rgb[:, :, 1], rgb[:, :, 2], ndvi, ndwi],
-                           axis=-1).astype(np.float32)
-
-        if source == "sentinel2":
-            band_label = "['B4', 'B3', 'B2', 'NDVI', 'NDWI']"
-        else:
-            band_label = "['SR_B4', 'SR_B3', 'SR_B2', 'NDVI', 'NDWI']"
-
-        print(f"[GEE] output shape: {stacked.shape} | bands: {band_label} | source={source}")
-        print(
-            f"[GEE] Extracted multi-band stack | RGB min/max: {rgb.min():.4f} / {rgb.max():.4f} | "
-            f"NDVI min/max: {ndvi.min():.4f} / {ndvi.max():.4f} | "
-            f"NDWI min/max: {ndwi.min():.4f} / {ndwi.max():.4f}"
-        )
+        arrays = []
+        for b in MS_BANDS:
+            if b not in properties:
+                raise ValueError(f"Band {b} missing from fetched sampleRectangle properties")
+            arrays.append(np.array(properties[b], dtype=np.float32))
+            
+        stacked = np.stack(arrays, axis=-1)
+        
+        # Normalize and Diagnostic
+        stacked = np.clip(stacked, 0, 10000) / 10000.0
+        
+        # Log basic stats periodically (only for non-recursive calls)
+        print(f"[GEE] Fetch Complete | shape: {stacked.shape}")
+        
         return stacked
 
     except Exception as e:
-        raise RuntimeError(f"Failed to download multi-band image via getThumbURL: {e}")
+        if "Too many pixels" in str(e):
+             raise RuntimeError(f"Fetch still exceeds limit even with tiling. Try a smaller area. Error: {e}")
+        raise RuntimeError(f"Failed to extract array via sampleRectangle: {e}")
 
 
 # ─────────────────────────── Main Fetch Function ─────────────────────
@@ -514,6 +463,14 @@ def fetch_satellite_image(bbox: Dict, start_date: str, end_date: str,
             bbox, start_date, end_date, scale, project_id, use_indices=use_indices
         )
     except (ValueError, Exception) as e:
+        # If in multispectral mode (use_indices=True), Landsat-8 is NOT a valid fallback
+        # because it does not have the 13 bands the model expects.
+        if use_indices:
+            raise RuntimeError(
+                f"Sentinel-2 multispectral (13-band) fetch failed: {e}\n"
+                f"Cannot fall back to Landsat-8 for multispectral analysis."
+            )
+        
         print(f"[GEE] Sentinel-2 failed: {e}")
         print(f"[GEE] Falling back to Landsat-8...")
         try:

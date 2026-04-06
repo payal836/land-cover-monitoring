@@ -95,9 +95,13 @@ def plot_land_cover_map(class_map: np.ndarray,
     ax.set_title(title, fontsize=14, fontweight='bold')
     ax.axis('off')
 
+    # Diagnostic logging for legend and mask verification
+    print(f"[VIS] Rendering '{title}' | Shape: {class_map.shape} | Unique IDs: {np.unique(class_map)}")
+
     # Legend
     patches = []
-    unique_classes = np.unique(class_map)
+    # Explicitly filter out the mask index (-1) to avoid duplicate entries or "Water" labels for no-data
+    unique_classes = [c for c in np.unique(class_map) if c != -1]
     for cls_id in unique_classes:
         if cls_id < len(class_names):
             display = DISPLAY_NAMES.get(class_names[cls_id], class_names[cls_id])
@@ -377,11 +381,14 @@ def plot_satellite_image(image: np.ndarray,
     # Ensure 3 channels
     if display_img.ndim == 2:
         display_img = np.stack([display_img] * 3, axis=-1)
+    elif display_img.shape[2] == 13:
+        # Index 3: B4 (Red), 2: B3 (Green), 1: B2 (Blue)
+        display_img = display_img[:, :, [3, 2, 1]]
     elif display_img.shape[2] > 3:
-        display_img = display_img[:, :, :3]
+        display_img = display_img[:, :, [2, 1, 0]]
 
     display_img = np.nan_to_num(display_img, nan=0.0)
-    display_img = np.clip(display_img, 0, 1)
+    display_img = np.clip(display_img * 3.5, 0, 1)
 
     ax.imshow(display_img)
     ax.set_title(title, fontsize=14, fontweight='bold')
@@ -430,28 +437,31 @@ def plot_metrics_summary(metrics: Dict[str, float]) -> go.Figure:
     return fig
 
 
-def plot_confidence_map(confidence_map: np.ndarray, title: str = "Confidence Map") -> plt.Figure:
+def plot_confidence_map(confidence_map: np.ndarray, title: str = "Uncertainty Heatmap") -> plt.Figure:
     """
-    Plot the model confidence map.
+    Plot the model confidence map (Heatmap of Confusion).
 
     Args:
-        confidence_map: 2D array of confidence scores [0, 1]
+        confidence_map: 2D array of confidence scores [0.0 - 1.0]
         title: Title of the plot
 
     Returns:
         Matplotlib Figure
     """
-    fig, ax = plt.subplots(figsize=(8, 8))
+    fig, ax = plt.subplots(figsize=(8, 8), facecolor='#0e1117')
     
-    # Use a colormap that goes from dark blue (low) to bright yellow (high confidence)
-    im = ax.imshow(confidence_map, cmap='viridis', vmin=0.0, vmax=1.0)
+    # Using 'magma' colormap: Black/Purple = Low Confidence, Yellow/White = Certainty
+    # This clearly highlights the 'edges' where the model is confused (Uncertainty)
+    im = ax.imshow(confidence_map, cmap='magma', vmin=0.0, vmax=1.0)
     
-    ax.set_title(title, fontsize=16, pad=15)
+    # Custom styling for research paper quality
+    ax.set_title(title, fontsize=16, fontweight='bold', color='white', pad=20)
     ax.axis('off')
     
-    # Add a colorbar
-    cbar = fig.colorbar(im, ax=ax, shrink=0.8)
-    cbar.set_label('Confidence Score', rotation=270, labelpad=20)
+    # Add a colorbar for quantitative reference
+    cbar = fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+    cbar.set_label('Model Confidence Score', color='white', fontsize=12, labelpad=15)
+    cbar.ax.tick_params(colors='white')
     
     plt.tight_layout()
     return fig

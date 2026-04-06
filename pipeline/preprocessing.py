@@ -10,11 +10,11 @@ from typing import List, Tuple, Dict
 from dataclasses import dataclass
 
 
-# Defaults: overlapping tiles (smaller context per patch + overlap → smoother maps)
+# Defaults: overlapping tiles (matching EuroSAT-MS 64×64 size)
 DEFAULT_PATCH_SIZE = 64
-DEFAULT_STRIDE = 224
-# Training / classifier spatial size (train_model.py uses 224×224)
-MODEL_INPUT_SIZE = 224
+DEFAULT_STRIDE = 16 # Dense HD mode (4x overlap for 64-px patches)
+# Training / classifier spatial size (matches Colab training @ 64×64)
+MODEL_INPUT_SIZE = 64
 
 
 # ─────────────────────────── Data Classes  ───────────────────────────
@@ -59,10 +59,16 @@ def normalize_image(image: np.ndarray, method: str = "minmax") -> np.ndarray:
     image = image.astype(np.float32)
 
     if method == "minmax":
-        # STEP 4: Normalization (Ensure input matches training)
-        # Directly scaling input array values / 255.0 to adhere strictly to bounds
-        if np.nanmax(image) > 1.0:
-            image = image / 255.0
+        # RESEARCH-GRADE NORMALIZATION: Ensure input is in [0, 1] range.
+        # If max is > 1.0, we detect if it's 8-bit (255) or 16-bit (10000/32768)
+        mx = float(np.nanmax(image))
+        if mx > 1.0:
+            if mx <= 255.0:
+                image = image / 255.0
+            elif mx <= 10001.0:
+                image = image / 10000.0  # Sentinel-2 DN
+            else:
+                image = image / mx  # Generic auto-scaling fallback
         
         # Clip to ensure validity and handle any odd outliers
         image = np.clip(image, 0.0, 1.0)
@@ -116,6 +122,7 @@ def create_patches(image: np.ndarray,
         stride = max(1, patch_size // 2)
 
     h, w = image.shape[:2]
+    true_h, true_w = h, w
     channels = image.shape[2] if image.ndim == 3 else 1
 
     if image.ndim == 2:
@@ -197,7 +204,7 @@ def create_patches(image: np.ndarray,
     return PatchCollection(
         patches=patches_array,
         metadata=metadata,
-        original_shape=(h, w, channels),
+        original_shape=(true_h, true_w, channels),
         patch_size=patch_size,
         stride=stride,
         grid_rows=grid_rows,
@@ -211,9 +218,8 @@ def prepare_batch(patches: np.ndarray) -> "torch.Tensor":
     """
     Convert patch array to PyTorch tensor ready for model inference.
 
-    Crops smaller than MODEL_INPUT_SIZE are bilinearly resized to 224×224 to
-    match EfficientNet training in train_model.py. Then ImageNet normalization
-    and HWC → CHW.
+    Uses torch.nn.functional.interpolate for high-precision float32 resizing,
+    avoiding PIL uint8 precision loss.
 
     Args:
         patches: Array of shape (N, H, W, C) with values in [0, 1]
@@ -222,40 +228,24 @@ def prepare_batch(patches: np.ndarray) -> "torch.Tensor":
         PyTorch tensor of shape (N, C, H, W), normalized
     """
     import torch
-    from PIL import Image
+    import torch.nn.functional as F
 
-    # Ensure 3 channels
-    if patches.shape[-1] == 1:
-        patches = np.repeat(patches, 3, axis=-1)
-    elif patches.shape[-1] > 3:
-        patches = patches[:, :, :, :3]
+    # HWC -> (N, C, H, W)
+    t = torch.from_numpy(patches).permute(0, 3, 1, 2).to(torch.float32)
 
-    ph, pw = patches.shape[1], patches.shape[2]
+    # Ensure at least 3 channels (for compatibility if needed, though MS uses 13)
+    if t.shape[1] == 1:
+        t = t.repeat(1, 3, 1, 2)
+
+    # High-precision resizing
+    ph, pw = t.shape[2], t.shape[3]
     if ph != MODEL_INPUT_SIZE or pw != MODEL_INPUT_SIZE:
-        n = patches.shape[0]
-        resized = np.zeros(
-            (n, MODEL_INPUT_SIZE, MODEL_INPUT_SIZE, 3), dtype=np.float32
+        t = F.interpolate(
+            t, size=(MODEL_INPUT_SIZE, MODEL_INPUT_SIZE),
+            mode='bilinear', align_corners=False
         )
-        for i in range(n):
-            p = np.clip(patches[i], 0.0, 1.0)
-            pil_img = Image.fromarray((p * 255.0).astype(np.uint8))
-            pil_r = pil_img.resize(
-                (MODEL_INPUT_SIZE, MODEL_INPUT_SIZE), Image.BILINEAR
-            )
-            resized[i] = np.asarray(pil_r).astype(np.float32) / 255.0
-        patches = resized
 
-    # ImageNet normalization constants
-    mean = np.array([0.485, 0.456, 0.406]).reshape(1, 1, 1, 3)
-    std = np.array([0.229, 0.224, 0.225]).reshape(1, 1, 1, 3)
-
-    # Normalize
-    normalized = (patches - mean) / std
-
-    # HWC → CHW
-    normalized = normalized.transpose(0, 3, 1, 2)
-
-    return torch.tensor(normalized, dtype=torch.float32)
+    return t
 
 
 # ─────────────────────────── Resize Utility ──────────────────────────
@@ -308,13 +298,11 @@ def preprocess_image(image: np.ndarray,
     # Step 1: Normalize
     normalized = normalize_image(image, method="minmax")
 
-    # Step 2: Ensure 3 channels
+    # Step 2: Ensure at least 3 channels (if greyscale, repeat)
     if normalized.ndim == 2:
         normalized = np.stack([normalized] * 3, axis=-1)
     elif normalized.shape[2] == 1:
         normalized = np.repeat(normalized, 3, axis=-1)
-    elif normalized.shape[2] > 3:
-        normalized = normalized[:, :, :3]
 
     # Step 3: Create patches
     patch_collection = create_patches(normalized, patch_size, stride)

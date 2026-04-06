@@ -111,6 +111,140 @@ Why these features are useful:
 - **Batch size**: 16
 - **Trainable params**: classifier head only (`model._fc`)
 
+# Hyperparameters Used in Entire Project
+## A) Base training (`train_model.py`)
+- `BATCH_SIZE = 32`
+- `NUM_EPOCHS = 15`
+- `LEARNING_RATE = 1e-3`
+- `WEIGHT_DECAY = 1e-4`
+- Data split: `TRAIN_SPLIT = 0.8`, `VAL_SPLIT = 0.1`, `TEST_SPLIT = 0.1`
+- Early stopping: `PATIENCE = 5`
+- Scheduler (`ReduceLROnPlateau`): `factor=0.5`, `patience=2`
+- Split reproducibility: `manual_seed(42)`
+- DataLoader: `num_workers=0`, `pin_memory=True`
+
+Training transforms:
+- Resize: `224x224`
+- `RandomHorizontalFlip(p=0.5)`
+- `RandomVerticalFlip(p=0.5)`
+- `RandomRotation(15)`
+- `ColorJitter(brightness=0.2, contrast=0.2, saturation=0.2)`
+- Normalize:
+  - mean `[0.485, 0.456, 0.406]`
+  - std `[0.229, 0.224, 0.225]`
+
+## B) Fine-tuning (`finetune_gee.py`)
+- `PATCH_SIZE = 224`
+- `STRIDE = 112`
+- `BATCH_SIZE = 16`
+- `EPOCHS = 50`
+- `LR = 1e-4`
+- Device: `cuda` if available else `cpu`
+
+Fine-tuning strategy hyperparameters:
+- Freeze all parameters, unfreeze only classifier head (`model._fc`)
+- Optimizer: `Adam(model._fc.parameters(), lr=1e-4)`
+- Weighted CE loss with class weights:
+  - `weights_i = total_samples / max(class_count_i, 1)`
+  - then normalized by dividing by mean weight
+
+Pseudo-label thresholds in `auto_label(patch)`:
+- If `ndwi_mean > 0.1`: water-like (`SeaLake` if `ndvi_mean < 0.2`, else `River`)
+- Else NDVI thresholds:
+  - `> 0.42`: `Forest`
+  - `> 0.37`: `HerbaceousVegetation`
+  - `> 0.30`: `AnnualCrop`
+  - `> 0.23`: `Pasture`
+  - `> 0.15`: `PermanentCrop`
+  - `< 0.08`: `Industrial`
+  - `< 0.12`: `Highway`
+  - else: `Residential`
+
+## C) Preprocessing & inference (`pipeline/preprocessing.py`, `pipeline/classification.py`)
+Preprocessing constants:
+- `DEFAULT_PATCH_SIZE = 64`
+- `DEFAULT_STRIDE = 224`
+- `MODEL_INPUT_SIZE = 224`
+
+Patch handling:
+- Low-information patch removal threshold: `std < 0.02`
+- If `stride >= patch_size`, stride is auto-adjusted to `patch_size // 2`
+
+Normalization:
+- Min-max style normalization to `[0,1]`, clipping, NaN-to-zero
+- Batch ImageNet normalization:
+  - mean `[0.485, 0.456, 0.406]`
+  - std `[0.229, 0.224, 0.225]`
+
+`classify_image()` defaults:
+- `patch_size = 128`
+- `stride = 64`
+- `batch_size = 32`
+
+Reconstruction and smoothing hyperparameters:
+- Dominance rebalance trigger: `max_prob > 0.7`
+- Rebalance weight formula constant: `+0.1` in `1/(global_probs+0.1)`
+- Gaussian smoothing: `kernel_size=[15,15]`, `sigma=[5.0,5.0]`
+
+Spectral correction multipliers in reconstruction:
+- Vegetation channel multiplier: `(1 + ndvi)`
+- Water channel multipliers: `(1 + ndwi)` and `(1 - clip(ndvi,0,1)*0.5)`
+- Urban channel multiplier: `1.1`
+
+NDVI demo-mode thresholds (`classify_with_indices`):
+- `ndwi > 0.1` -> Water
+- else `ndvi > 0.5` -> Forest
+- else `ndvi > 0.3` -> Vegetation
+- else Urban
+
+## D) GEE fetch hyperparameters (`pipeline/data_fetch.py`)
+- `MAX_CLOUD_COVER = 20` (Landsat cloud filter)
+- `DEFAULT_SCALE = 10` meters
+- Cache path: `data/satellite_images`
+
+Sentinel-2 collection and masking:
+- Dataset: `COPERNICUS/S2_SR_HARMONIZED`
+- Cloudiness filter: `CLOUDY_PIXEL_PERCENTAGE < 10`
+- SCL keep mask classes: `{4,5,6,7}`
+
+Thumbnail extraction:
+- Default dimensions: `512`
+- RGB visualization range: `min=0.0`, `max=0.3`
+- NDVI/NDWI thumbnail range: `min=-1.0`, `max=1.0`
+
+Landsat-8 optical scaling:
+- Multiply `0.0000275`, then add `-0.2`
+
+Cache validity safeguards:
+- Reject cached image if `size < 100` or `max < 1e-6`
+
+## E) Dashboard runtime tunables (`dashboard/app.py`)
+- Region size slider: min `1`, max `50`, default `5` (km half-width)
+- Patch size options: `[128, 224, 64]` (default `128`)
+- Stride options: `[64, 32, 96, 112, 128, 224]` (default `64`)
+- Year selectors range: `2016` to `2025`
+- Default coordinate inputs:
+  - latitude `28.6139`
+  - longitude `77.2090`
+- Demo mode checkbox default: `False`
+
+## F) Environmental metric coefficients (`pipeline/environmental_metrics.py`)
+PRI coefficients:
+- Urban: `+1.0`
+- Forest: `-0.8`
+- Vegetation: `-0.5`
+- Water: `-0.6`
+
+Environmental health score coefficients:
+- SSI component weight: `0.35`
+- PRI component weight: `0.35`
+- LDI component weight: `0.30`
+
+Sub-score scaling constants:
+- `ssi_score = max(0, 100 - 50*SSI)`
+- `pri_score = max(0, min(100, 50 - PRI))`
+- `ldi_score = max(0, 100 - 5*abs(LDI))`
+
 # Pipeline Explanation
 1. **Data loading**
    - User picks location and years in dashboard.
