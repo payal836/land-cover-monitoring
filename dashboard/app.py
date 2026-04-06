@@ -28,6 +28,7 @@ from utils.visualization import (
     plot_urban_growth, plot_gauge, plot_green_cover_loss,
     plot_satellite_image, plot_metrics_summary, CLASS_COLORS, DISPLAY_NAMES
 )
+from utils.aqi import fetch_aqi_by_city, fetch_aqi_by_coords
 from pipeline.preprocessing import preprocess_image
 from pipeline.classification import (
     classify_image, load_model, classify_patches,
@@ -40,6 +41,9 @@ from pipeline.transition_analysis import (
 from pipeline.environmental_metrics import (
     compute_all_metrics, format_metrics_report
 )
+
+# ── Load API Keys ──
+AQI_TOKEN = os.getenv("WAQI_API_KEY")
 
 
 # ─────────────────────────── Page Configuration ─────────────────────
@@ -476,10 +480,23 @@ if run_pipeline:
 
         # ── Step 6: Environmental Metrics ──
         with st.status("🌱 Computing environmental metrics...", expanded=True) as status:
-            st.write("Computing SSI, PRI, LDI, and other metrics...")
+            st.write("Fetching real-time air quality data (AQI)...")
+            # Fetch AQI based on input method
+            if use_coords:
+                AQI_real = fetch_aqi_by_coords(lat, lon, AQI_TOKEN)
+            else:
+                AQI_real = fetch_aqi_by_city(location_name, AQI_TOKEN)
+            
+            st.write(f"  Live AQI: {AQI_real}")
+            
+            st.write("Computing SSI, PRI, LDI, and other hybrid metrics...")
             metrics = compute_all_metrics(
                 result_t1["distribution"],
-                result_t2["distribution"]
+                result_t2["distribution"],
+                AQI_real=AQI_real,
+                class_map_t2=result_t2["class_map"],
+                image_t2=image_t2,
+                class_names=result_t2["class_names"]
             )
             st.write(f"  Environmental Health Score: {metrics['environmental_health_score']}/100")
             status.update(label="✅ Metrics computed!", state="complete")
@@ -498,7 +515,7 @@ if run_pipeline:
         with loc_col2:
             st.metric("📅 Period", f"{year_t1} → {year_t2}")
         with loc_col3:
-            st.metric("📐 Area", f"{region_size*2}×{region_size*2} km")
+            st.metric("💨 Real-Time AQI", metrics["aqi_real"])
         with loc_col4:
             health = metrics["environmental_health_score"]
             delta_color = "normal" if health >= 50 else "inverse"
@@ -590,37 +607,32 @@ if run_pipeline:
         col1, col2, col3 = st.columns(3)
         with col1:
             fig = plot_gauge(
-                metrics["ssi_t2"], "Sustainability Stress (SSI)",
+                metrics["ssi_scalar"], "Sustainability Stress (SSI)",
                 min_val=0, max_val=2.0
             )
             st.plotly_chart(fig, use_container_width=True)
-            delta = metrics["ssi_change"]
-            st.metric("SSI Change", f"{metrics['ssi_t2']:.4f}",
-                      delta=f"{delta:+.4f}",
-                      delta_color="inverse")
+            st.metric("SSI (Sustainability)", f"{metrics['ssi_scalar']:.4f}")
 
         with col2:
-            # Normalize PRI for gauge display
-            pri_display = max(0, min(100, metrics["pri_t2"] + 50))
+            # PRI scalar is already normalized [0, 1] in the hybrid framework
+            pri_display = metrics["pri_scalar"] * 100
             fig = plot_gauge(
                 pri_display, "Pollution Risk (PRI)",
                 min_val=0, max_val=100,
                 thresholds={"low": 33, "medium": 66, "high": 100}
             )
             st.plotly_chart(fig, use_container_width=True)
-            st.metric("PRI Change", f"{metrics['pri_t2']:.4f}",
-                      delta=f"{metrics['pri_change']:+.4f}",
-                      delta_color="inverse")
+            st.metric("Pollution Risk", f"{metrics['pri_scalar']:.4f}")
 
         with col3:
-            ldi_display = max(0, min(100, abs(metrics["ldi"]) * 5))
+            ldi_display = metrics["ldi_scalar"] * 100
             fig = plot_gauge(
                 ldi_display, "Land Degradation (LDI)",
                 min_val=0, max_val=100,
                 thresholds={"low": 33, "medium": 66, "high": 100}
             )
             st.plotly_chart(fig, use_container_width=True)
-            st.metric("LDI", f"{metrics['ldi']:.4f}")
+            st.metric("Degradation Index", f"{metrics['ldi_scalar']:.4f}")
 
         # ── Section 6: Comparison Charts ──
         st.markdown("### 📈 Comparative Analysis")
